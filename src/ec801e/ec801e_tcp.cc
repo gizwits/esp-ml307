@@ -108,15 +108,15 @@ bool Ec801ETcp::Connect(const std::string& host, int port) {
     xEventGroupClearBits(event_group_handle_, EC801E_TCP_CONNECTED | EC801E_TCP_DISCONNECTED | EC801E_TCP_ERROR);
 
     bool use_buffer_mode = access_mode_ == TcpAccessMode::Buffer;
-    int view_mode = use_buffer_mode ? 0 : 1;
     int access_mode = static_cast<int>(access_mode_);
     ESP_LOGI(TAG, "TCP id=%d access mode: %s", tcp_id_,
              use_buffer_mode ? "buffer/QIRD" : "direct push/QIURC");
 
-    // 缓存模式使用文档的分行 QIRD 格式，直吐模式使用单行 QIURC 格式。
-    at_uart_->SendCommand("AT+QICFG=\"close/mode\",1;+QICFG=\"viewmode\"," +
-                          std::to_string(view_mode) +
-                          ";+QICFG=\"sendinfo\",1;+QICFG=\"dataformat\",0,0");
+    // Match UDP and SSL on this modem-wide setting. QIRD accepts either viewmode.
+    if (!at_uart_->SendCommand("AT+QICFG=\"close/mode\",1;+QICFG=\"viewmode\",1;"
+                               "+QICFG=\"sendinfo\",1;+QICFG=\"dataformat\",0,0")) {
+        ESP_LOGW(TAG, "Failed to configure EC801E socket format id=%d", tcp_id_);
+    }
 
     // 无条件关闭，确保模块侧 ID 空闲（忽略返回值）
     at_uart_->SendCommand("AT+QICLOSE=" + std::to_string(tcp_id_));

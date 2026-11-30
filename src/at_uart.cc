@@ -7,6 +7,13 @@
 #include <cstdlib>
 #include <sstream>
 #include <chrono>
+#include <atomic>
+#include "ec801e_at_response.h"
+
+// There is one AT command channel per physical UART. The send and receive
+// tasks share this flag to distinguish metadata from an all-numeric body.
+static std::atomic<bool> qird_metadata_requests[UART_NUM_MAX]{};
+
 
 #define TAG "AtUart"
 // 通道等待超过该阈值视为明显排队/竞争，打印告警辅助定位 GPS/数据通信互相卡顿的问题
@@ -402,21 +409,32 @@ bool AtUart::ParseResponse() {
     }
 
     // ========== 特殊处理：缓存模式 AT+QIRD 返回的原始数据 ==========
-    // viewmode=0 格式：+QIRD: <read_actual_length>\r\n<raw_data>\r\n
+    // EC801E viewmode is shared by its sockets. Accept both
+    // "+QIRD: <length>\r\n<data>\r\n" and "+QIRD: <length>,<data>\r\n".
     // raw_data 可能包含 \r\n，必须按 read_actual_length 精确定位。
     if (rx_buffer_.size() >= 7 && rx_buffer_.compare(0, 7, "+QIRD: ") == 0) {
-        auto header_end = rx_buffer_.find("\r\n", 7);
-        if (header_end == std::string::npos) return false;
-
-        std::string len_str = rx_buffer_.substr(7, header_end - 7);
-        if (is_number(len_str)) {
-            int data_length = std::stoi(len_str);
-            size_t data_start = header_end + 2;
-            size_t response_end = data_start;
-            if (data_length > 0) {
-                response_end = data_start + static_cast<size_t>(data_length) + 2;
-                if (rx_buffer_.size() < response_end) return false;
+        const auto frame = ec801e::ParseEc801eQird(
+            rx_buffer_, qird_metadata_requests[uart_num_].load());
+        if (frame.status == ec801e::QirdStatus::Incomplete) return false;
+        if (frame.status == ec801e::QirdStatus::Malformed) {
+            static std::atomic<unsigned> malformed_count{0};
+            const unsigned count = ++malformed_count;
+            if ((count & (count - 1)) == 0) {
+                ESP_LOGW(TAG, "Dropped malformed QIRD uart=%d bytes=%zu buffered=%zu count=%u",
+                         uart_num_, frame.consumed, rx_buffer_.size(), count);
             }
+            rx_buffer_.erase(0, frame.consumed);
+            return true;
+        }
+        if (frame.status == ec801e::QirdStatus::Data) {
+            static std::atomic<bool> logged_inline{false};
+            if (frame.inline_data && !logged_inline.exchange(true)) {
+                ESP_LOGI(TAG, "QIRD inline data observed uart=%d bytes=%zu",
+                         uart_num_, frame.payload_size);
+            }
+            const int data_length = static_cast<int>(frame.payload_size);
+            const size_t data_start = frame.payload_offset;
+            const size_t response_end = frame.consumed;
 
             std::string raw_data;
             if (data_length > 0) {
@@ -698,13 +716,12 @@ bool AtUart::ParseResponse() {
         std::istringstream iss(values);
         std::string item;
         while (std::getline(iss, item, ',')) {
-            AtArgumentValue argument;
-            if (item.front() == '"') {
+            AtArgumentValue argument{};
+            if (!item.empty() && item.front() == '"') {
                 argument.type = AtArgumentValue::Type::String;
                 argument.string_value = item.substr(1, item.size() - 2);
-            } else if (item.find(".") != std::string::npos) {
+            } else if (ec801e::TryParseAtDecimal(item, argument.double_value)) {
                 argument.type = AtArgumentValue::Type::Double;
-                argument.double_value = std::stod(item);
             } else if (is_number(item)) {
                 argument.type = AtArgumentValue::Type::Int;
                 argument.int_value = std::stoi(item);
@@ -823,6 +840,12 @@ bool AtUart::SendData(const char* data, size_t length) {
 bool AtUart::SendCommand(const std::string& command, size_t timeout_ms, bool add_crlf) {
     int64_t t_request = esp_timer_get_time();
     std::lock_guard<std::recursive_timed_mutex> lock(command_mutex_);
+    auto& qird_metadata = qird_metadata_requests[uart_num_];
+    qird_metadata.store(ec801e::IsQirdMetadataRequest(command));
+    struct ClearQirdMetadata {
+        std::atomic<bool>& flag;
+        ~ClearQirdMetadata() { flag.store(false); }
+    } clear_qird_metadata{qird_metadata};
     int64_t wait_us = esp_timer_get_time() - t_request;
     if (wait_us > CHANNEL_CONTENTION_WARN_US) {
         // 通道被别的命令占用了较长时间才轮到本条，常见于 GPS 轮询与 MQTT/HTTP 数据通信抢占同一 AT 通道
